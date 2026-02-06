@@ -6,49 +6,53 @@ import { build } from "../make/cmd";
 import { copyFileSync } from "node:fs";
 import { logOutputAction, log } from "@ozibuild/core/log";
 
-/** Represents an output cpp object. */
-export interface CppObject {
-  /** .o file for the compile cpp. */
-  obj: string;
+import { argTransform, Buildable, argValue, OziArg, argBuild, argsFlatten } from '../core/build';
+import { OziFile } from "../core/types";
+import { cmd, cmdOutputFile } from '../core/cmd';
+
+export type CppSourceArg = string | OziFile;
+export type CppCompileArgs = (string | OziFile)[];
+
+function resolveFile(ctx: SourceDirContext, src: CppSourceArg): OziFile {
+  if (src instanceof OziFile) {
+    return src;
+  }
+  return ctx.sourceFile(src);
 }
 
-/** Compiles a single c++ source to object.
- *
- * @param ctx {SourceDirContext} source directory context. `cpp.includes` and `cpp.flags` are read from context.
- * @param params.src {string} source file, relative to source directory or absolute
- * @param params.cflags {string[]} compilation flags passed explicitly
- *
- * In addition to explicit cflags,
- * cppCompile uses the cflags from the config relative to the source context,
- * specified through `cpp.cflags` key.
- *
- * Most of the time this function doesn't need to be invoked directly,
- *
- *
- * @returns a promise of the compiled cpp object.
- */
-export async function cppCompile(
-  ctx: SourceDirContext,
-  params: {
-    src: string;
-    deps: string[];
-    cflags: string[];
-  },
-): Promise<CppObject> {
-  const obasename = basename(params.src, extname(params.src)) + ".o";
-  const obj = ctx.outputFile(obasename);
-  const cflagsFromConfig = ctx.config.getOptional("cpp.flags", []) as string[];
-  const srcPath = ctx.resolvePath(params.src);
-  const cmd = ["g++", "-c", "-o", obj]
-    .concat(cflagsFromConfig)
-    .concat(params.cflags)
-    .concat(srcPath);
-  await cachedCmd(
-    ctx,
-    { file: obj },
-    { deps: params.deps.concat([srcPath]), cmd },
-  );
-  return { obj };
+function cppSourceToObjArg(ctx: SourceDirContext, src: CppSourceArg): OziFile {
+  let path: string = src as string;
+  if (src instanceof OziFile) {
+    path = src.path;
+  }
+  const obasename = basename(path, extname(path)) + ".o";
+  return ctx.outputFile(obasename);
+}
+
+export function cppCompile(ctx: SourceDirContext, params: {
+  src: OziArg<CppSourceArg>;
+  cflags: OziArg<string[]>[];
+  hdrs?: OziArg<OziFile[]>[];
+}): Buildable<OziFile> {
+  return new Buildable<OziFile>(async () => {
+    const src = resolveFile(ctx, await argBuild(params.src));
+    const cflags = dedupe(await argBuild(argsFlatten(params.cflags)));
+    const obj = cppSourceToObjArg(ctx, src.path);
+    const cflagsFromConfig = ctx.config.getOptional("cpp.flags", []) as string[];
+    const hdrs = await argBuild(argsFlatten(params.hdrs || []));
+    await cmd(ctx, {
+      cmd: 'g++',
+      args: [
+        '-c',
+        '-o', cmdOutputFile(obj),
+        ...cflagsFromConfig,
+        ...cflags,
+        src
+      ],
+      deps: hdrs
+    }).build();
+    return obj;
+  });
 }
 
 /** Represents the output of a compiled c++ library
@@ -60,15 +64,39 @@ export interface CppLibrary {
   /** ldflags required for linking against the library, e.g. libraries */
   ldflags: string[];
   /** The library archive file (libX.a). */
-  lib?: string;
+  lib?: OziFile;
   /** Headers, as absolute path to their sources, which are part of the library */
-  hdrs?: string[];
+  hdrs?: OziFile[];
   /** Shared libraries that are part of the library. */
-  sharedLibs?: string[];
+  sharedLibs?: OziFile[];
 }
 
 function selectIncludes(ctx: SourceDirContext): string[] {
   return ctx.config.getOptional("cpp.include", []) as string[];
+}
+
+export function cppLibrary(ctx: SourceDirContext, params: {
+  lib: string,
+  hdrs: OziArg<CppSourceArg>[],
+  srcs: OziArg<CppSourceArg>[],
+  deps: OziArg<CppLibrary>[],
+}): Buildable<CppLibrary> {
+  const cflags = params.deps.map(dep => argTransform(dep, d => d.cflags));
+  const depHdrs = argsFlatten(params.deps.map(dep => argTransform(dep, d => d.hdrs || [])));
+  const hdrs = params.hdrs.concat(depHdrs);
+  const objs = params.srcs.map(src => cppCompile(ctx, { src, hdrs, cflags }));
+
+  const lib = ctx.outputFile(`lib${params.lib}.a`);
+  const depLDFlags = params.deps.map(dep => argTransform(dep, d => d.ldflags || []));
+  const ldflags: OziArg<string[]>[] = [[`-L${dirname(lib.path)}`, `-l${lib}`], ...depLDFlags];
+  return cmd(ctx, {
+    cmd: "ar",
+    args: ["rcs", cmdOutputFile(lib), ...objs]
+  }).chain(async () => ({
+    lib,
+    cflags: [],
+    ldflags: await argsFlatten(ldflags)
+  }));
 }
 
 /** Builds a static library from C++ source files.
@@ -79,7 +107,7 @@ function selectIncludes(ctx: SourceDirContext): string[] {
  * @param deps
  * @returns
  */
-export async function cppLibrary(
+export async function cppLibrary2(
   ctx: SourceDirContext,
   lib: string,
   params: {

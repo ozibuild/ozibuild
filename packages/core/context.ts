@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import { join, isAbsolute, relative, resolve, normalize } from 'node:path';
 import { OzibuildConfig } from './config';
 import { check } from './check';
+import { OziDir, OziFile } from './types';
 
 /** Represents the context of a directory within source tree, which consists of:
  * 
@@ -73,6 +74,28 @@ export class SourceDirContext {
     return normalize(join(this.absolutePath, relativePath));
   }
 
+  sourceFile(relativePath: string): OziFile {
+    return new OziFile(this.resolvePath(relativePath));
+  }
+
+  sourceDir():  OziDir {
+    return new OziDir(this.sourcePath);
+  }
+
+  outputFile(relativePath: string): OziFile {
+    if (isAbsolute(relativePath)) {
+      return new OziFile(relativePath);
+    }
+    return new OziFile(this.outputPath(false), relativePath);
+  }
+
+  outputDir(relativePath: string): OziDir {
+    if (isAbsolute(relativePath)) {
+      return new OziDir(relativePath);
+    }
+    return new OziDir(this.outputPath(false), relativePath);
+  }
+
   /**  */
   outputPath(mkdirs: boolean): string {
     const rootOutdir = this.config.outdir;
@@ -82,14 +105,6 @@ export class SourceDirContext {
       mkdirSync(outputPath, { recursive: true });
     }
     return outputPath;
-  }
-
-  /** Computes the full part of a filename relative to the output path. */
-  outputFile(filename: string): string {
-    if (isAbsolute(filename)) {
-      return filename;
-    }
-    return join(this.outputPath(true), filename);
   }
 
   get cachePath() {

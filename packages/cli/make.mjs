@@ -48,7 +48,13 @@ export async function make(targets) {
     }
     const module = await import(script.script);
     for (let i = 1; i < parts.length; ++i) {
-      promises.push(module[parts[i]]());
+      let promise = module[parts[i]]();
+      if (promise instanceof Buildable) {
+        promise = promise.build();
+      }
+      if (promise instanceof Promise) {
+        promises.push(promise);
+      }
     }
   }
   await Promise.all(promises);
