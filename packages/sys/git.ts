@@ -1,12 +1,10 @@
-import { SourceDirContext } from "../core/context";
-import { build } from "../make/cmd";
-
-import { join } from "node:path";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { cmd, make, MakeContext, SourceDirContext } from "@ozibuild/core";
 
-/** Clones a git repository.
+/** Clones (or updates) a git repository.
  *
- * @param ctx source context, repository is cloned into {@link SourceDirContext.outputDir}
+ * @param ctx source context, repository is cloned into {@link SourceDirContext.outputPath}
  * @param repository name of the repository, the output directory name.
  * @param params.url repository url
  * @param params.branch instructs to clone to a certain branch
@@ -24,33 +22,26 @@ export async function git(
 ): Promise<string> {
   const cwd = ctx.outputPath(true);
   const dir = join(cwd, repository);
-  if (existsSync(dir)) {
-    if (params.branch || params.tag) {
-      await build(
-        ctx,
-        { dir },
-        {
-          cmd: ["git", "checkout", params.branch || params.tag || ""],
-          cwd: dir,
-        },
-      );
-      await build(
-        ctx,
-        { dir },
-        {
-          cmd: ["git", "pull", "origin", params.branch || params.tag || ""],
-          cwd: dir,
-        },
-      );
-    } else {
-      await build(ctx, { dir }, { cmd: ["git", "pull"], cwd: dir });
-    }
-  } else {
-    const cmd = ["git", "clone", params.url, repository];
-    if (params.branch) {
-      cmd.push(`--branch=${params.branch}`);
-    }
-    await build(ctx, { dir }, { cmd, cwd });
-  }
+  await make(ctx, {
+    output: { label: `git:${dir}` },
+    params: ["git", params.url, params.branch || "", params.tag || "", dir],
+    builder: async (makeContext: MakeContext) => {
+      if (existsSync(join(dir, ".git"))) {
+        if (params.branch || params.tag) {
+          const ref = params.branch || params.tag || "";
+          await cmd(makeContext, "git", ["checkout", ref], { cwd: dir });
+          await cmd(makeContext, "git", ["pull", "origin", ref], { cwd: dir });
+        } else {
+          await cmd(makeContext, "git", ["pull"], { cwd: dir });
+        }
+      } else {
+        const args = ["clone", params.url, repository];
+        if (params.branch) {
+          args.push(`--branch=${params.branch}`);
+        }
+        await cmd(makeContext, "git", args, { cwd });
+      }
+    },
+  });
   return dir;
 }

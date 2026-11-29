@@ -1,11 +1,11 @@
-import { sourceDirContext } from "@ozibuild/core/context.js";
-import { buildCmd } from "@ozibuild/make/cmd.js";
+import { makeCmd, sourceDirContext } from "@ozibuild/core";
 
 const ctx = sourceDirContext(import.meta.dirname);
 
 export async function helloWorld() {
-  return await buildCmd(ctx, {
-    bin: 'echo',
-    args: ['Hello, World!']
-});
+  return await makeCmd(ctx, {
+    output: "hello",
+    bin: "echo",
+    args: ["Hello, World!"],
+  });
 }

@@ -64,7 +64,7 @@ export function logOutputAction(
 
 /** Logs the fact that the output is cached.
  *
- * @param output  Output path. If it is relative it is assumed relative to the outputRoot.
+ * @param output Output path. If it is relative it is assumed relative to the outputRoot.
  * @param options Log options.
  * @param cacheInfo Information based on which it was determined the output was cached.
  */
@@ -103,9 +103,18 @@ export function prefixError(prefix: string, message: string) {
 const loggers: PrefixProgressLog[] = [];
 let scheduledLog: NodeJS.Timeout | undefined = undefined;
 
+function stopProgressLogIfEmpty() {
+  if (loggers.length === 0 && scheduledLog != null) {
+    clearInterval(scheduledLog);
+    scheduledLog = undefined;
+  }
+}
+
 function scheduleProgressLog(logger: PrefixProgressLog) {
-  loggers.push(logger);
-  if (loggers.length > 1 && scheduledLog == null) {
+  if (!loggers.includes(logger)) {
+    loggers.push(logger);
+  }
+  if (loggers.length > 0 && scheduledLog == null) {
     scheduledLog = setInterval(() => {
       for (let logger = loggers.shift(); logger; logger = loggers.shift()) {
         if (logger.writeNext()) {
@@ -113,11 +122,9 @@ function scheduleProgressLog(logger: PrefixProgressLog) {
           break;
         }
       }
-      if (loggers.length == 0) {
-        clearInterval(scheduledLog);
-        scheduledLog = undefined;
-      }
+      stopProgressLogIfEmpty();
     }, 200);
+    scheduledLog.unref();
   }
 }
 
@@ -128,13 +135,15 @@ export class PrefixProgressLog {
 
   finished = false;
 
-  /** Logs a message by enqueing it into the progress queue. */
+  /** Logs a message by enqueuing it into the progress queue. */
   log(message: string) {
-    if (!process.stdout.clearLine || !process.stdout.cursorTo) {
+    if (this.finished || !process.stdout.clearLine || !process.stdout.cursorTo) {
       return;
     }
-    scheduleProgressLog(this);
     this.logQueue.push(...message.split("\n").filter((line) => line !== ""));
+    if (this.logQueue.length > 0) {
+      scheduleProgressLog(this);
+    }
   }
 
   /** Writes the next line as the progress input. */
@@ -152,5 +161,11 @@ export class PrefixProgressLog {
 
   finish() {
     this.finished = true;
+    this.logQueue.length = 0;
+    const idx = loggers.indexOf(this);
+    if (idx !== -1) {
+      loggers.splice(idx, 1);
+    }
+    stopProgressLogIfEmpty();
   }
 }

@@ -1,9 +1,11 @@
 {
   "name": "ozibuild",
-  "version": "0.0.1",
+  "version": "0.9.0",
   "description": "Build anything with organized scripts.",
   "main": "index.js",
   "scripts": {
+    "build": "npm --prefix packages/core run build && npm --prefix packages/cpp run build && npm --prefix packages/sys run build",
+    "test": "node --test test/*.test.mjs",
     "docs": "typedoc"
   },
   "repository": {

@@ -1,7 +1,12 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { SourceDirContext } from "../core/context";
-import { build } from "../make/cmd";
 import { join } from "node:path";
+import {
+  cmd,
+  make,
+  makeCmd,
+  MakeContext,
+  SourceDirContext,
+} from "@ozibuild/core";
 
 export async function cmakeGitLib(
   ctx: SourceDirContext,
@@ -9,49 +14,56 @@ export async function cmakeGitLib(
   params: {
     gitUrl: string;
     gitBranch?: string;
-    cmakeDefs?: any;
+    cmakeDefs?: Record<string, any>;
     makeTargets?: string[];
   },
 ): Promise<string> {
   const cwd = ctx.outputPath(true);
   const dir = join(cwd, name);
-  if (existsSync(dir)) {
-    if (params.gitBranch) {
-      await build(
-        ctx,
-        { dir },
-        { cmd: ["git", "checkout", params.gitBranch], cwd: dir },
-      );
-    }
-    await build(ctx, { dir }, { cmd: ["git", "pull"], cwd: dir });
-  } else {
-    const cmd = ["git", "clone", params.gitUrl];
-    if (params.gitBranch) {
-      cmd.push(`--branch=${params.gitBranch}`);
-    }
-    await build(ctx, { dir }, { cmd, cwd });
-  }
+
+  // Deduplicate clone/checkout/pull as a single per-pass task so concurrent targets never race.
+  await make(ctx, {
+    output: { label: `git:${dir}` },
+    params: ["git", params.gitUrl, params.gitBranch || "", dir],
+    builder: async (makeContext: MakeContext) => {
+      if (existsSync(join(dir, ".git"))) {
+        if (params.gitBranch) {
+          await cmd(makeContext, "git", ["checkout", params.gitBranch], {
+            cwd: dir,
+          });
+        }
+        await cmd(makeContext, "git", ["pull"], { cwd: dir });
+      } else {
+        const args = ["clone", params.gitUrl, name];
+        if (params.gitBranch) {
+          args.push(`--branch=${params.gitBranch}`);
+        }
+        await cmd(makeContext, "git", args, { cwd });
+      }
+    },
+  });
+
   const buildDir = join(dir, "build");
   if (!existsSync(buildDir)) {
     mkdirSync(buildDir, { recursive: true });
   }
-  await build(
-    ctx,
-    { label: `cmake configure ${name}` },
-    {
-      cmd: ["cmake", ".."].concat(cmakeDefsFlags(params.cmakeDefs)),
-      cwd: buildDir,
-    },
-  );
-  await build(
-    ctx,
-    { label: `make ${name}` },
-    { cmd: ["make", "-j"].concat(params.makeTargets || []), cwd: buildDir },
-  );
+  await makeCmd(ctx, {
+    output: { file: join(buildDir, "CMakeCache.txt") },
+    bin: "cmake",
+    args: [".."].concat(cmakeDefsFlags(params.cmakeDefs)),
+    deps: [{ file: join(dir, "CMakeLists.txt") }],
+    options: { cwd: buildDir },
+  });
+  await makeCmd(ctx, {
+    output: { label: `make ${name}` },
+    bin: "make",
+    args: ["-j"].concat(params.makeTargets || []),
+    options: { cwd: buildDir },
+  });
   return dir;
 }
 
-function cmakeDefsFlags(defs?: any): string[] {
+function cmakeDefsFlags(defs?: Record<string, any>): string[] {
   if (!defs) {
     return [];
   }

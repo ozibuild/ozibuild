@@ -1,8 +1,6 @@
-import { existsSync, mkdirSync } from "node:fs";
-import { SourceDirContext } from "../core/context";
-import { build, objargs } from "../make/cmd";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { cachedCmd } from "@ozibuild/make";
+import { makeCmd, objargs, SourceDirContext } from "@ozibuild/core";
 import { requireBin } from "./syslib";
 
 export async function make(
@@ -10,47 +8,45 @@ export async function make(
   name: string,
   params: {
     dir: string;
-    configure?: any;
+    configure?: Record<string, any>;
     targets?: string[];
     install?: boolean;
   },
 ): Promise<string> {
-  const cwd = ctx.outputPath(true);
+  ctx.outputPath(true);
   const dir = params.dir;
   if (existsSync(join(dir, "configure.ac"))) {
-    requireBin(ctx, "autoreconf");
-    requireBin(ctx, "libtool");
-    await cachedCmd(
-      ctx,
-      { file: join(dir, "configure") },
-      {
-        deps: [join(dir, "configure.ac")],
-        cmd: ["autoreconf", "-fi"],
-        cwd: dir,
-      },
-    );
+    await requireBin(ctx, "autoreconf");
+    await requireBin(ctx, "libtool");
+    await makeCmd(ctx, {
+      output: { file: join(dir, "configure") },
+      bin: "autoreconf",
+      args: ["-fi"],
+      deps: [{ file: join(dir, "configure.ac") }],
+      options: { cwd: dir },
+    });
   }
-  await cachedCmd(
-    ctx,
-    { file: join(dir, "Makefile") },
-    {
-      deps: [join(dir, "configure")],
-      cmd: ["./configure"].concat(objargs(params.configure || {})),
-      cwd: dir,
-    },
-  );
-  requireBin(ctx, "make");
-  await build(
-    ctx,
-    { label: `make ${name}` },
-    { cmd: ["make", "-j"].concat(params.targets || []), cwd: dir },
-  );
+  await makeCmd(ctx, {
+    output: { file: join(dir, "Makefile") },
+    bin: "./configure",
+    args: objargs(params.configure || {}),
+    deps: [{ file: join(dir, "configure") }],
+    options: { cwd: dir },
+  });
+  await requireBin(ctx, "make");
+  await makeCmd(ctx, {
+    output: { label: `make ${name}` },
+    bin: "make",
+    args: ["-j"].concat(params.targets || []),
+    options: { cwd: dir },
+  });
   if (params.install) {
-    await build(
-      ctx,
-      { label: `make install ${name}` },
-      { cmd: ["make", "install"], cwd: dir },
-    );
+    await makeCmd(ctx, {
+      output: { label: `make install ${name}` },
+      bin: "make",
+      args: ["install"],
+      options: { cwd: dir },
+    });
   }
   return dir;
 }

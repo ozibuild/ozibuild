@@ -1,62 +1,105 @@
-import { SpawnOptions } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 
-import { cmd } from "@ozibuild/make";
-import { prefixError, SourceDirContext } from "@ozibuild/core";
+import {
+  cmd,
+  make,
+  MakeContext,
+  prefixError,
+  SourceDirContext,
+} from "@ozibuild/core";
 import { CppLibrary } from "./cpp_lang";
+
+declare global {
+  var oziSyslibOutputs: Map<string, string>;
+}
+globalThis.oziSyslibOutputs =
+  globalThis.oziSyslibOutputs || new Map<string, string>();
+
+function sanitizeFileSegment(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
 
 export async function requireBin(
   ctx: SourceDirContext,
   tool: string,
   message?: string,
-) {
-  try {
-    return await cmd("which", [tool], {});
-  } catch (e) {
-    prefixError(
-      tool,
-      `required binary (${tool}) could not be resolved: ${message || ""}`,
-    );
-    throw new Error(`Required binary (${tool}) could not be resolved.`);
-  }
+): Promise<string> {
+  const label = `requireBin:${tool}`;
+  const cacheKey = `${ctx.root.absolutePath}:${label}`;
+  await make(ctx.root, {
+    output: { label },
+    params: ["which", tool],
+    builder: async (makeContext: MakeContext) => {
+      try {
+        const out = await cmd(makeContext, "which", [tool], {});
+        globalThis.oziSyslibOutputs.set(cacheKey, out);
+      } catch {
+        prefixError(
+          tool,
+          `required binary (${tool}) could not be resolved: ${message || ""}`,
+        );
+        throw new Error(`Required binary (${tool}) could not be resolved.`);
+      }
+    },
+  });
+  return globalThis.oziSyslibOutputs.get(cacheKey) ?? "";
 }
 
 export async function requireCmd(
   ctx: SourceDirContext,
   args: string[],
   message?: string,
-) {
-  try {
-    return await cmd(args[0], args.slice(1), {});
-  } catch (e) {
-    prefixError(
-      args[0],
-      `${message || "Following command should succeed"}: ${args.join(" ")}`,
-    );
-    throw new Error(`Required command failed: ${args.join(" ")}`);
-  }
+): Promise<string> {
+  const label = `requireCmd:${args.join(" ")}`;
+  const cacheKey = `${ctx.root.absolutePath}:${label}`;
+  await make(ctx.root, {
+    output: { label },
+    params: args,
+    builder: async (makeContext: MakeContext) => {
+      try {
+        const out = await cmd(makeContext, args[0], args.slice(1), {});
+        globalThis.oziSyslibOutputs.set(cacheKey, out);
+      } catch {
+        prefixError(
+          args[0],
+          `${message || "Following command should succeed"}: ${args.join(" ")}`,
+        );
+        throw new Error(`Required command failed: ${args.join(" ")}`);
+      }
+    },
+  });
+  return globalThis.oziSyslibOutputs.get(cacheKey) ?? "";
 }
 
 export async function pkgConfig(
   ctx: SourceDirContext,
   module: string,
 ): Promise<CppLibrary> {
-  const pkgConfigOpts: SpawnOptions = {
-    cwd: ctx.absolutePath, // Run from source directory to get relative includes and lib dirs
-  };
-  const libInfo: CppLibrary = { cflags: [], ldflags: [] };
-  const cmd1 = cmd("pkg-config", ["--cflags", module], pkgConfigOpts).then(
-    (cflags: string) =>
-      (libInfo.cflags = cflags
-        .split(" ")
-        .map((cflag) => cflag.trim())
-        .filter((cflag) => !!cflag)),
+  const outFile = ctx.outputFile(
+    `.pkgconfig/${sanitizeFileSegment(module)}.json`,
   );
-  const cmd2 = cmd("pkg-config", ["--libs", module], pkgConfigOpts).then(
-    (ldflags: string) =>
-      (libInfo.ldflags = ldflags
-        .split(" ")
-        .map((ldflag) => ldflag.trim())
-        .filter((ldflag) => !!ldflag)),
-  );
-  return Promise.all([cmd1, cmd2]).then(() => libInfo);
+  await make(ctx, {
+    output: { file: outFile },
+    deps: [],
+    params: ["pkg-config", module, `cwd:${ctx.absolutePath}`],
+    builder: async (makeContext: MakeContext) => {
+      const spawnOpts = { cwd: ctx.absolutePath };
+      const [cflagsRaw, ldflagsRaw] = await Promise.all([
+        cmd(makeContext, "pkg-config", ["--cflags", module], spawnOpts),
+        cmd(makeContext, "pkg-config", ["--libs", module], spawnOpts),
+      ]);
+      const libInfo: CppLibrary = {
+        cflags: cflagsRaw
+          .split(" ")
+          .map((cflag) => cflag.trim())
+          .filter((cflag) => !!cflag),
+        ldflags: ldflagsRaw
+          .split(" ")
+          .map((ldflag) => ldflag.trim())
+          .filter((ldflag) => !!ldflag),
+      };
+      writeFileSync(outFile, JSON.stringify(libInfo, null, 2));
+    },
+  });
+  return JSON.parse(readFileSync(outFile, "utf8")) as CppLibrary;
 }

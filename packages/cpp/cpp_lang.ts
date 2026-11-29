@@ -1,29 +1,31 @@
+import { copyFileSync, rmSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 
-import { SourceDirContext } from "../core/context";
-import { cachedCmd, cacheInfo } from "../make/cache";
-import { build } from "../make/cmd";
-import { copyFileSync } from "node:fs";
-import { logOutputAction, log } from "@ozibuild/core/log";
+import {
+  cmd,
+  Dep,
+  log,
+  logOutputAction,
+  make,
+  makeCmd,
+  MakeContext,
+  MakeEntity,
+  resolveDepValues,
+  SourceDirContext,
+} from "@ozibuild/core";
 
 /** Represents an output cpp object. */
 export interface CppObject {
-  /** .o file for the compile cpp. */
+  /** .o file for the compiled cpp. */
   obj: string;
 }
 
 /** Compiles a single c++ source to object.
  *
- * @param ctx {SourceDirContext} source directory context. `cpp.includes` and `cpp.flags` are read from context.
- * @param params.src {string} source file, relative to source directory or absolute
- * @param params.cflags {string[]} compilation flags passed explicitly
- *
- * In addition to explicit cflags,
- * cppCompile uses the cflags from the config relative to the source context,
- * specified through `cpp.cflags` key.
- *
- * Most of the time this function doesn't need to be invoked directly,
- *
+ * @param ctx source directory context. `cpp.include` and `cpp.flags` are read from context.
+ * @param params.src source file, relative to source directory or absolute
+ * @param params.deps header/file dependencies
+ * @param params.cflags compilation flags passed explicitly
  *
  * @returns a promise of the compiled cpp object.
  */
@@ -38,16 +40,20 @@ export async function cppCompile(
   const obasename = basename(params.src, extname(params.src)) + ".o";
   const obj = ctx.outputFile(obasename);
   const cflagsFromConfig = ctx.config.getOptional("cpp.flags", []) as string[];
-  const srcPath = ctx.resolvePath(params.src);
-  const cmd = ["g++", "-c", "-o", obj]
-    .concat(cflagsFromConfig)
-    .concat(params.cflags)
-    .concat(srcPath);
-  await cachedCmd(
-    ctx,
-    { file: obj },
-    { deps: params.deps.concat([srcPath]), cmd },
-  );
+  const args: (MakeEntity | string)[] = [
+    "-c",
+    "-o",
+    obj,
+    ...cflagsFromConfig,
+    ...params.cflags,
+    { file: params.src },
+  ];
+  await makeCmd(ctx, {
+    output: { file: obj },
+    bin: "g++",
+    args,
+    deps: params.deps.map((dep) => ({ file: dep })),
+  });
   return { obj };
 }
 
@@ -71,74 +77,64 @@ function selectIncludes(ctx: SourceDirContext): string[] {
   return ctx.config.getOptional("cpp.include", []) as string[];
 }
 
-/** Builds a static library from C++ source files.
- *
- * @param ctx {SourceDirContext} source directory context
- * @param lib
- * @param srcs
- * @param deps
- * @returns
- */
+/** Builds a static library from C++ source files. */
 export async function cppLibrary(
   ctx: SourceDirContext,
   lib: string,
   params: {
     hdrs?: string[];
     srcs: string[];
-    deps?: Promise<CppLibrary>[];
+    deps?: Dep<CppLibrary>[];
   },
 ): Promise<CppLibrary> {
   const outdir = ctx.outputPath(true);
   const outlib = join(outdir, `lib${lib}.a`);
   const hdrs = (params.hdrs || []).map((hdr) => ctx.resolvePath(hdr));
-  return Promise.all(params.deps || []).then((resolvedDeps) => {
-    const includes = selectIncludes(ctx);
-    const cflags = dedupe(
-      resolvedDeps
-        .flatMap((dep) => dep.cflags)
-        .concat(includes.map((include) => `-I${include}`)),
-    );
-    const hdrDeps = dedupe(
-      hdrs.concat(resolvedDeps.flatMap((dep) => dep.hdrs || [])),
-    );
-    const objs = params.srcs.map((src) =>
-      cppCompile(ctx, { src, deps: hdrDeps, cflags }),
-    );
-    return Promise.all(objs).then((resolvedObjs) => {
-      const objs = resolvedObjs.map((resolvedObj) => resolvedObj.obj);
-      const cmd = ["ar", "rcs", outlib].concat(objs);
-      return cachedCmd(
-        ctx,
-        { file: outlib },
-        { deps: objs, cwd: outdir, cmd },
-      ).then(() => ({
-        hdrs,
-        cflags,
-        ldflags: [`-L${outdir}`, `-l${lib}`].concat(
-          dedupe(resolvedDeps.flatMap((dep) => dep.ldflags)),
-        ),
-        lib: outlib,
-      }));
-    });
+  const resolvedDeps = await resolveDepValues(params.deps);
+  const includes = selectIncludes(ctx);
+  const cflags = dedupe(
+    resolvedDeps
+      .flatMap((dep) => dep.cflags)
+      .concat(includes.map((include) => `-I${include}`)),
+  );
+  const hdrDeps = dedupe(
+    hdrs.concat(resolvedDeps.flatMap((dep) => dep.hdrs || [])),
+  );
+  const resolvedObjs = await Promise.all(
+    params.srcs.map((src) => cppCompile(ctx, { src, deps: hdrDeps, cflags })),
+  );
+  const objs = resolvedObjs.map((resolvedObj) => resolvedObj.obj);
+  const arArgs = ["rcs", outlib, ...objs];
+  await make(ctx, {
+    output: { file: outlib },
+    deps: objs.map((obj) => ({ file: obj })),
+    params: ["ar", ...arArgs, `cwd:${outdir}`],
+    builder: async (makeContext: MakeContext) => {
+      rmSync(outlib, { force: true });
+      await cmd(makeContext, "ar", arArgs, { cwd: outdir });
+    },
   });
+  return {
+    hdrs,
+    cflags,
+    ldflags: [`-L${outdir}`, `-l${lib}`].concat(
+      dedupe(resolvedDeps.flatMap((dep) => dep.ldflags)),
+    ),
+    lib: outlib,
+  };
 }
 
-/** Provides a headers only library from C++ source headers.
- *
- * @param ctx {SourceDirContext} source directory context
- * @param deps
- * @returns
- */
+/** Provides a headers only library from C++ source headers. */
 export async function cppHeadersLibrary(
   ctx: SourceDirContext,
   params: {
     include: string;
     hdrs?: string[];
-    deps?: Promise<CppLibrary>[];
+    deps?: Dep<CppLibrary>[];
   },
 ): Promise<CppLibrary> {
   if (params.deps) {
-    await Promise.all(params.deps);
+    await resolveDepValues(params.deps);
   }
   return {
     hdrs: (params.hdrs || []).map((hdr) => ctx.resolvePath(hdr)),
@@ -157,38 +153,42 @@ export async function cppBinary(
   bin: string,
   params: {
     srcs: string[];
-    deps?: Promise<CppLibrary>[];
+    deps?: Dep<CppLibrary>[];
   },
 ): Promise<CppBinary> {
   const outdir = ctx.outputPath(true);
   const outbin = join(outdir, bin);
-  return Promise.all(params.deps || []).then((resolvedDeps) => {
-    const cflags = dedupe(resolvedDeps.flatMap((dep) => dep.cflags));
-    const hdrDeps = dedupe(resolvedDeps.flatMap((dep) => dep.hdrs || []));
-    const objs = params.srcs.map((src) =>
-      cppCompile(ctx, { src, deps: hdrDeps, cflags }),
-    );
-    const sharedLibs = dedupe(
-      resolvedDeps.flatMap((dep) => dep.sharedLibs || []),
-    );
-    return Promise.all(objs).then((resolvedObjs) => {
-      const objs = resolvedObjs.map((resolvedObj) => resolvedObj.obj);
-      const ldflags = dedupe(
-        resolvedDeps
-          .flatMap((resolvedDep) => resolvedDep.ldflags)
-          .concat(ctx.config.getOptional("cpp.ldflags", [])),
-      );
-      const cmd = ["g++", "-o", outbin].concat(objs).concat(ldflags);
-      const depLibs = resolvedDeps
-        .map((resolvedDep) => resolvedDep.lib)
-        .filter((lib) => lib != null);
-      return cachedCmd(
-        ctx,
-        { file: outbin },
-        { deps: objs.concat(depLibs), cmd },
-      ).then(() => ({ bin: outbin, sharedLibs }));
-    });
+  const resolvedDeps = await resolveDepValues(params.deps);
+  const cflags = dedupe(resolvedDeps.flatMap((dep) => dep.cflags));
+  const hdrDeps = dedupe(resolvedDeps.flatMap((dep) => dep.hdrs || []));
+  const resolvedObjs = await Promise.all(
+    params.srcs.map((src) => cppCompile(ctx, { src, deps: hdrDeps, cflags })),
+  );
+  const sharedLibs = dedupe(
+    resolvedDeps.flatMap((dep) => dep.sharedLibs || []),
+  );
+  const objs = resolvedObjs.map((resolvedObj) => resolvedObj.obj);
+  const ldflags = dedupe(
+    resolvedDeps
+      .flatMap((resolvedDep) => resolvedDep.ldflags)
+      .concat(ctx.config.getOptional("cpp.ldflags", []) as string[]),
+  );
+  const depLibs = resolvedDeps
+    .map((resolvedDep) => resolvedDep.lib)
+    .filter((lib): lib is string => lib != null);
+  const args: (MakeEntity | string)[] = [
+    "-o",
+    outbin,
+    ...objs.map((obj) => ({ file: obj })),
+    ...ldflags,
+  ];
+  await makeCmd(ctx, {
+    output: { file: outbin },
+    bin: "g++",
+    args,
+    deps: depLibs.map((lib) => ({ file: lib })),
   });
+  return { bin: outbin, sharedLibs };
 }
 
 export async function cppTest(
@@ -196,46 +196,60 @@ export async function cppTest(
   bin: string,
   params: {
     srcs: string[];
-    deps?: Promise<CppLibrary>[];
+    deps?: Dep<CppLibrary>[];
     data?: string[];
   },
 ): Promise<CppBinary> {
-  return cppBinary(ctx, bin, params).then((test) => {
-    const cwd = dirname(test.bin);
-    const out = ctx.outputPath(true);
-    for (const d of params.data || []) {
-      const dOut = join(out, d);
-      const dCacheInfo = cacheInfo(ctx, dOut, [d], []);
-      if (dCacheInfo.isCacheHit) {
-        continue;
-      }
-      copyFileSync(ctx.resolvePath(d), dOut);
-      dCacheInfo.save();
-    }
-    logOutputAction(test.bin, "testing...", { cwd });
-    return build(
-      ctx,
-      { label: basename(test.bin) },
-      {
-        cmd: [test.bin],
-        cwd: ctx.outputPath(false),
-        env: {
-          LD_PRELOAD: (test.sharedLibs || []).join(":"),
-        },
+  const test = await cppBinary(ctx, bin, params);
+  const cwd = dirname(test.bin);
+  const out = ctx.outputPath(true);
+  const dataOuts: string[] = [];
+  for (const d of params.data || []) {
+    const dOut = join(out, d);
+    dataOuts.push(dOut);
+    await make(ctx, {
+      output: { file: dOut },
+      deps: [{ file: d }],
+      builder: () => {
+        copyFileSync(ctx.resolvePath(d), dOut);
       },
-    ).then((out) => {
-      log(out);
-      return test;
     });
+  }
+  const stdout: string[] = [];
+  const hasSharedLibs = test.sharedLibs != null && test.sharedLibs.length > 0;
+  await make(ctx, {
+    output: { label: basename(test.bin) },
+    deps: [{ file: test.bin }, ...dataOuts.map((d) => ({ file: d }))],
+    params: [test.bin, `cwd:${ctx.outputPath(false)}`],
+    builder: async (makeContext: MakeContext) => {
+      logOutputAction(test.bin, "testing...", { cwd });
+      await cmd(
+        makeContext,
+        test.bin,
+        [],
+        {
+          cwd: ctx.outputPath(false),
+          ...(hasSharedLibs
+            ? { env: { ...process.env, LD_PRELOAD: test.sharedLibs!.join(":") } }
+            : {}),
+        },
+        undefined,
+        stdout,
+      );
+      if (stdout.length > 0) {
+        log(stdout.join(""));
+      }
+    },
   });
+  return test;
 }
 
-/** Given a list of string, keeps only first occurence of duplicate values. */
+/** Given a list of strings, keeps only the last occurrence (preserving link order). */
 function dedupe(a: string[]): string[] {
-  const s = new Map();
+  const s = new Map<string, number>();
   a.forEach((e) => s.set(e, (s.get(e) || 0) + 1));
   return a.filter((e) => {
-    const c = s.get(e) - 1;
+    const c = (s.get(e) || 1) - 1;
     s.set(e, c);
     return c === 0;
   });

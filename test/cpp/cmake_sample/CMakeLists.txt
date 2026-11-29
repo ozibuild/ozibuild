@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.10)
+project(tiny_cmake CXX)
+add_executable(tiny_bin main.cpp)
+if(DEFINED GREET_NUM)
+  target_compile_definitions(tiny_bin PRIVATE GREET_NUM=${GREET_NUM})
+endif()

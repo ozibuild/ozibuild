@@ -1,6 +1,6 @@
 {
   "name": "@ozibuild/cpp",
-  "version": "0.0.1",
+  "version": "0.9.0",
   "description": "Build anything with organized scripts: cpp support.",
   "main": "index.js",
   "scripts": {
@@ -23,7 +23,6 @@
   },
   "homepage": "https://github.com/ozibuild/ozibuild#readme",
   "devDependencies": {
-    "@ozibuild/core": "file:../core",
-    "@ozibuild/make": "file:../make"
+    "@ozibuild/core": "file:../core"
   }
 }

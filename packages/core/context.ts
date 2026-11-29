@@ -1,42 +1,43 @@
 /** @module core */
-import { findRootPath } from './root';
+import { findRootPath } from "./root";
 
-import { mkdirSync } from 'node:fs';
-import { join, isAbsolute, relative, resolve, normalize } from 'node:path';
-import { OzibuildConfig } from './config';
-import { check } from './check';
+import { mkdirSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
+import { OzibuildConfig } from "./config";
+import { check } from "./check";
 
 /** Represents the context of a directory within source tree, which consists of:
- * 
+ *
  * - Reference to the source directory, its parent and the source root.
  * - Access to configuration(s).
  * - Resolved output directory configured for the source directory.
- * 
+ *
  * Most tools use the SourceDirContext for locating inputs in source tree
  * and derive the path of target outputs.
- * 
+ *
  * It is expected to be initiated only in the scripts for the source directory,
  * see {@link sourceDirContext} for examples.
- * 
+ *
  * @summary Represents the context of a source directory.
  */
 export class SourceDirContext {
-
   /** Constructor used by {@link sourceDirContext}. Don't use directly.
-   * 
+   *
    * @param root root context containing this source context. null for root
    * @param parent direct parent context for this source context. null for root.
    * @param path absolute path for root or relative path for non-root.
    */
-  constructor(root: SourceDirContext | null,
+  constructor(
+    root: SourceDirContext | null,
     parent: SourceDirContext | null,
-    path: string) {
+    path: string,
+  ) {
     this.root = root || this;
     if (this.root === this) {
       this.parent = undefined;
       this.absolutePath = path;
-      this.sourcePath = '.';
-      this.config = new OzibuildConfig(join(path, '.ozibuild/config.json'));
+      this.sourcePath = ".";
+      this.config = new OzibuildConfig(join(path, ".ozibuild/config.json"));
     } else {
       this.parent = parent!;
       this.absolutePath = join(this.root.absolutePath, path);
@@ -62,18 +63,18 @@ export class SourceDirContext {
   /**
    * Resolves a path relative to this source directory to an absolute path.
    * If the given path is already absolute, no changes are made.
-   * 
+   *
    * @param relativePath path to resolve, relative to this directory or absolute.
    * @return resolved absolute path.
    */
-  resolvePath(relativePath: string) {
+  resolvePath(relativePath: string): string {
     if (isAbsolute(relativePath)) {
-      return relativePath;
+      return normalize(relativePath);
     }
     return normalize(join(this.absolutePath, relativePath));
   }
 
-  /**  */
+  /** Computes the output directory path corresponding to this source directory. */
   outputPath(mkdirs: boolean): string {
     const rootOutdir = this.config.outdir;
     const rootOutputPath = resolve(this.root.absolutePath, rootOutdir);
@@ -84,75 +85,138 @@ export class SourceDirContext {
     return outputPath;
   }
 
-  /** Computes the full part of a filename relative to the output path. */
-  outputFile(filename: string): string {
+  /** Resolves a path relative to this directory's output path without creating directories. */
+  resolveOutputPath(filename: string): string {
     if (isAbsolute(filename)) {
-      return filename;
+      return normalize(filename);
     }
-    return join(this.outputPath(true), filename);
+    return normalize(join(this.outputPath(false), filename));
   }
 
-  get cachePath() {
-    return join(this.root.absolutePath, '.ozibuild/cache', this.sourcePath);
+  /** Computes the full path of a filename relative to the output path.
+   * Creates parent directories unless `skipDirCreation` is true.
+   */
+  outputFile(filename: string, skipDirCreation = false): string {
+    if (isAbsolute(filename)) {
+      if (!skipDirCreation) {
+        mkdirSync(dirname(filename), { recursive: true });
+      }
+      return normalize(filename);
+    }
+    const fullPath = join(this.outputPath(!skipDirCreation), filename);
+    if (!skipDirCreation) {
+      mkdirSync(dirname(fullPath), { recursive: true });
+    }
+    return normalize(fullPath);
   }
 
-  get logPath() {
-    return join(this.root.absolutePath, '.ozibuild/log', this.sourcePath);
+  get cachePath(): string {
+    return join(this.root.absolutePath, ".ozibuild/cache", this.sourcePath);
   }
 
-  private children = new Map();
+  get logPath(): string {
+    return join(this.root.absolutePath, ".ozibuild/logs", this.sourcePath);
+  }
+
+  /** Returns a config handle for setting parent-level defaults on a nested child root. */
+  getChildConfig(childDir: string): {
+    setDefault: (objectPath: string, value: any) => void;
+    config: OzibuildConfig;
+  } {
+    const childCtx = sourceDirContext(this.resolvePath(childDir));
+    return {
+      config: childCtx.config,
+      setDefault: (objectPath: string, value: any) => {
+        childCtx.config.setParentDefault(objectPath, value);
+      },
+    };
+  }
+
+  private children = new Map<string, SourceDirContext>();
 
   /** Ensures the given direct sub-directory of this source path is initialized. */
-  initChild(dir: string) {
+  initChild(dir: string): SourceDirContext {
     let dirConfig = this.children.get(dir);
     if (!dirConfig) {
-      dirConfig = new SourceDirContext(this.root, this, join(this.sourcePath, dir));
+      dirConfig = new SourceDirContext(
+        this.root,
+        this,
+        join(this.sourcePath, dir),
+      );
       this.children.set(dir, dirConfig);
     }
     return dirConfig;
   }
 }
 
-/** Gets the initialized SourceConfig for the given directory. */
-function initSourceDirContext(root: SourceDirContext, sourcePath: string) {
+/** Gets the initialized SourceDirContext for the given directory. */
+function initSourceDirContext(
+  root: SourceDirContext,
+  sourcePath: string,
+): SourceDirContext {
+  if (!sourcePath || sourcePath === ".") {
+    return root;
+  }
   let dirContext = root;
-  for (const dir of sourcePath.split('/')) {
-    dirContext = dirContext.initChild(dir);
+  for (const dir of sourcePath.split("/")) {
+    if (dir && dir !== ".") {
+      dirContext = dirContext.initChild(dir);
+    }
   }
   return dirContext;
 }
 
-/** Global source dir context at the root of the hierarchy. */
-const rootContexts = new Map<string, SourceDirContext>();
+declare global {
+  var oziRootContexts: Map<string, SourceDirContext>;
+}
+globalThis.oziRootContexts =
+  globalThis.oziRootContexts || new Map<string, SourceDirContext>();
 
-function getRootContext(rootPath: string) {
-  if (!rootContexts.has(rootPath)) {
-    rootContexts.set(rootPath, new SourceDirContext(null, null, rootPath));
+function getRootContext(rootPath: string): SourceDirContext {
+  if (!globalThis.oziRootContexts.has(rootPath)) {
+    globalThis.oziRootContexts.set(
+      rootPath,
+      new SourceDirContext(null, null, rootPath),
+    );
   }
-  return rootContexts.get(rootPath)!;
+  return globalThis.oziRootContexts.get(rootPath)!;
+}
+
+/** Clears cached root contexts (mainly useful in tests). */
+export function resetRootContexts(): void {
+  globalThis.oziRootContexts.clear();
 }
 
 /** Gets the {@link SourceDirContext} for the given source directory.
- * 
+ *
  * Recommended Usage:
- * 
+ *
  * ```js
  * // ozibuild.cjs
- * const { sourceDirContext } = require('ozibuild/source');
+ * const { sourceDirContext } = require('@ozibuild/core');
  * const ctx = sourceDirContext(__dirname);
  * ```
- * 
+ *
  * ```js
  * // ozibuild.mjs
- * import { sourceDirContext } from 'ozibuild/source';
+ * import { sourceDirContext } from '@ozibuild/core';
  * const ctx = sourceDirContext(import.meta.dirname);
  * ```
- * 
+ *
  * @summary References the source directory for ozibuild manipulation.
  */
-export function sourceDirContext(sourceDirPath: string) {
-  check(isAbsolute(sourceDirPath), 'Directory initialization requires absolute paths, use __dirname or import.meta.dirname of the target source directory.');
+export function sourceDirContext(sourceDirPath: string): SourceDirContext {
+  check(
+    isAbsolute(sourceDirPath),
+    "Directory initialization requires absolute paths, use __dirname or import.meta.dirname of the target source directory.",
+  );
   const rootPath = findRootPath(sourceDirPath);
-  check(rootPath != null, `Cannot find root for '${sourceDirPath}'. Ensure .ozibuild directory at the root level.`);
-  return initSourceDirContext(getRootContext(rootPath!), relative(rootPath!, sourceDirPath));
+  check(
+    rootPath != null,
+    `Cannot find root for '${sourceDirPath}'. Ensure oziroot.{js,mjs,cjs} exists at the root level.`,
+  );
+  return initSourceDirContext(
+    getRootContext(rootPath!),
+    relative(rootPath!, sourceDirPath),
+  );
 }

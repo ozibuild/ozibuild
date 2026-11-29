@@ -1,88 +1,218 @@
-import { existsSync, watch } from 'node:fs';
-import { stdin } from 'node:process';
+import { existsSync, lstatSync, readdirSync, watch } from "node:fs";
+import { dirname, join, sep } from "node:path";
+import { stdin } from "node:process";
 
-import { resolveScript } from './make.mjs';
-import { setWatcher, resetWatcher } from '@ozibuild/core/watching.js';
+import { beginBuildPass, resetWatcher, setWatcher } from "@ozibuild/core";
+import { resolveTargets } from "./make.mjs";
 
+export const MAX_WATCH_DIR_FILES = 1000;
 
-/** Tracks files during builds, watches changes on files and runs scheduled builds after observed changes */
-class CliWatcher {
-  trackedDeps = new Set();
-  scheduledBuild;
-  lastChange = undefined;
-  lastBuild = undefined;
-  build;
-  target;
+function isNodeModulesPath(filePath) {
+  if (!filePath) {
+    return false;
+  }
+  const parts = filePath.split(/[\\/]/);
+  return parts.includes("node_modules");
+}
 
-  constructor(target, buildMethod) {
-    this.build = buildMethod;
-    this.target = target;
+/**
+ * Checks whether a directory contains at least `limit` files (recursively),
+ * stopping early as soon as `limit` is reached and skipping `node_modules`.
+ */
+export function dirExceedsFileLimit(dirPath, limit = MAX_WATCH_DIR_FILES) {
+  let count = 0;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name === "node_modules") {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        stack.push(join(current, entry.name));
+      } else {
+        count++;
+        if (count >= limit) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Coordinates watching leaf source dependencies for one or more build targets,
+ * ignoring generated build outputs, `node_modules`, and directories with 1000+ files,
+ * while invalidating in-memory build tasks on each rebuild pass.
+ */
+export class CliWatchManager {
+  knownOutputs = new Set();
+  watchers = new Map();
+  scheduledTimer = undefined;
+  running = false;
+  pendingRebuild = false;
+  closed = false;
+
+  constructor(entries, options = {}) {
+    this.entries = entries;
+    this.debounceMs = options.debounceMs ?? 200;
+    this.maxDirFiles = options.maxDirFiles ?? MAX_WATCH_DIR_FILES;
+    this.onBuildComplete = options.onBuildComplete;
+    this.onBuildError = options.onBuildError;
   }
 
+  /** Watcher interface callback invoked by `make()`. */
   track(target, deps) {
-    deps.forEach(dep => {
-      if (!existsSync(dep)) {
-        return;
+    if (this.closed) {
+      return;
+    }
+    if (target) {
+      this.knownOutputs.add(target);
+      const existingOutWatcher = this.watchers.get(target);
+      if (existingOutWatcher) {
+        existingOutWatcher.close();
+        this.watchers.delete(target);
       }
-      if (this.trackedDeps.has(dep)) {
-        return;
-      }
-      this.trackedDeps.add(dep);
-      watch(dep, () => {
-        this.scheduleBuild();
-      });
-    });
-  }
+    }
 
-  scheduleBuild() {
-    this.lastChange = new Date().getTime();
-    if (this.scheduledBuild == null) {
-      this.scheduledBuild = setTimeout(() => this.runBuild(), 1000);
+    for (const dep of deps) {
+      if (
+        !dep ||
+        this.knownOutputs.has(dep) ||
+        this.watchers.has(dep) ||
+        isNodeModulesPath(dep)
+      ) {
+        continue;
+      }
+      if (!existsSync(dep)) {
+        continue;
+      }
+      this.watchPath(dep);
     }
   }
 
-  async runBuild() {
-    while ((this.lastBuild == null)
-      || (this.lastChange != null && this.lastChange > this.lastBuild)) {
-      this.lastBuild = new Date().getTime();
-      if (this.trackedDeps.size === 0) {
-        if (!setWatcher(this)) {
-          console.info(`${this.target}: watch busy, rescheduling...`);
-          this.scheduleBuild();
+  watchPath(depPath) {
+    try {
+      const isDir = lstatSync(depPath).isDirectory();
+      if (isDir && dirExceedsFileLimit(depPath, this.maxDirFiles)) {
+        return;
+      }
+      const watcher = isDir
+        ? this.watchDir(depPath)
+        : watch(depPath, () => this.scheduleBuild());
+      if (watcher) {
+        watcher.on?.("error", () => {
+          this.watchers.delete(depPath);
+        });
+        this.watchers.set(depPath, watcher);
+      }
+    } catch {
+      // Ignore transient watch errors on ephemeral files
+    }
+  }
+
+  watchDir(dirPath) {
+    const onDirEvent = (_eventType, filename) => {
+      if (filename) {
+        const rel = String(filename);
+        if (isNodeModulesPath(rel)) {
+          return;
+        }
+        const changedDir = dirname(join(dirPath, rel));
+        if (
+          changedDir !== dirPath &&
+          changedDir.startsWith(dirPath + sep) &&
+          dirExceedsFileLimit(changedDir, this.maxDirFiles)
+        ) {
           return;
         }
       }
-      try {
-        console.info(`(Re)building ${this.target}...`);
-        await this.build();
-        console.info(`${this.target}: success`);
-      } catch (e) {
-        console.warn(`${this.target}: failure`);
+      if (dirExceedsFileLimit(dirPath, this.maxDirFiles)) {
+        return;
       }
-      resetWatcher(this);
+      this.scheduleBuild();
+    };
+    try {
+      return watch(dirPath, { recursive: true }, onDirEvent);
+    } catch {
+      return watch(dirPath, onDirEvent);
     }
-    this.scheduledBuild = undefined;
+  }
+
+  scheduleBuild() {
+    if (this.closed) {
+      return;
+    }
+    this.pendingRebuild = true;
+    if (this.running) {
+      return;
+    }
+    if (this.scheduledTimer != null) {
+      clearTimeout(this.scheduledTimer);
+    }
+    this.scheduledTimer = setTimeout(() => {
+      this.scheduledTimer = undefined;
+      this.runBuild();
+    }, this.debounceMs);
+  }
+
+  async runBuild() {
+    if (this.closed || this.running) {
+      return;
+    }
+    this.running = true;
+    try {
+      do {
+        this.pendingRebuild = false;
+        beginBuildPass();
+        setWatcher(this);
+        const label = this.entries.map((e) => e.label).join(" ");
+        try {
+          console.info(`(Re)building ${label}...`);
+          await Promise.all(this.entries.map((entry) => entry.fn()));
+          console.info(`${label}: success`);
+          this.onBuildComplete?.();
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          console.warn(`${label}: failure (${msg})`);
+          this.onBuildError?.(e);
+        } finally {
+          resetWatcher(this);
+        }
+      } while (this.pendingRebuild && !this.closed);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  close() {
+    this.closed = true;
+    if (this.scheduledTimer != null) {
+      clearTimeout(this.scheduledTimer);
+      this.scheduledTimer = undefined;
+    }
+    for (const watcher of this.watchers.values()) {
+      watcher.close();
+    }
+    this.watchers.clear();
+    resetWatcher(this);
   }
 }
 
-
-export async function ozibuildWatch(targets) {
-  for (const target of targets) {
-    const parts = target.split(':');
-    if (parts.length <= 1) {
-      console.error(`Target ${target} missing method to make`);
-      continue;
-    }
-    const script = resolveScript(parts[0]);
-    if (script.error) {
-      console.error(`Invalid script: ${parts[0]} (${script.error})`);
-      continue;
-    }
-    const module = await import(script.script);
-    for (let i = 1; i < parts.length; ++i) {
-      const watcher = new CliWatcher(`${parts[0]}:${parts[i]}`, module[parts[i]]);
-      watcher.runBuild();
-    }
+export async function ozibuildWatch(targets, options = {}) {
+  if (!targets || targets.length === 0) {
+    throw new Error("No targets specified to watch");
   }
+  const { resolved } = await resolveTargets(targets);
+  const manager = new CliWatchManager(resolved, options);
+  await manager.runBuild();
   stdin.resume();
+  return manager;
 }

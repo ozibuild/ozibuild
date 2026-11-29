@@ -24,18 +24,18 @@
   },
   "entryPoints": [
     "packages/core/index.ts",
-    "packages/make/index.ts",
+    "packages/cpp/index.ts",
+    "packages/sys/index.ts"
   ],
   "projectDocuments": [
     "README.md",
     "packages/cli/README.md",
-    "packages/core/README.md",
-    "packages/make/README.md",
+    "packages/core/README.md"
   ],
   "sortEntryPoints": false,
   "router": "structure",
   "out": "docs/",
   "plugin": [
-    "typedoc-github-theme",
+    "typedoc-github-theme"
   ]
 }

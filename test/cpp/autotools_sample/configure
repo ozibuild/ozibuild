@@ -1,0 +1,6 @@
+#!/bin/sh
+echo "CONFIG_ARGS=$*" > config.args
+cat << 'EOF' > Makefile
+all:
+	g++ -o tool main.cpp
+EOF

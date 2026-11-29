@@ -4,6 +4,17 @@ import { stdout } from "node:process";
 import { getExportedFunctions } from "./exported_functions.mjs";
 import { resolveScript } from "./make.mjs";
 
+const COMMANDS = ["config", "make", "version"];
+const COMMON_FLAGS = ["--help"];
+const CONFIG_ONLY_FLAGS = [
+  "--config",
+  "--merge-config",
+  "--set",
+  "--reset",
+  "--outdir",
+];
+const MAKE_ONLY_FLAGS = ["--watch", "--dump-config"];
+
 function listDirs(dirPath) {
   const dirnames = [];
   if (dirPath && (!existsSync(dirPath) || !lstatSync(dirPath).isDirectory())) {
@@ -21,7 +32,7 @@ function listDirs(dirPath) {
       }
     }
     dir.close();
-  } catch (error) {
+  } catch {
     // Ignore silently
   }
   return dirnames;
@@ -49,7 +60,7 @@ function listScripts(dirPath) {
       }
     }
     dir.close();
-  } catch (error) {
+  } catch {
     // Ignore silently
   }
   return scripts;
@@ -61,11 +72,9 @@ function completeDirs(target) {
   }
   const targetName = basename(target);
   if (targetName.indexOf(":") >= 0) {
-    // No completion: already expanding methods
     return [];
   }
   if (existsSync(target) && lstatSync(target).isFile()) {
-    // No completion: already a (script) file
     return [];
   }
   const dirs = listDirs(dirname(target));
@@ -78,11 +87,9 @@ function completeScripts(target) {
   }
   const targetName = basename(target);
   if (targetName.includes(":")) {
-    // No completion: already expanding methods
     return [];
   }
   if (existsSync(target) && lstatSync(target).isFile()) {
-    // No completion: already a (script) file
     return [];
   }
   const scripts = listScripts(dirname(target));
@@ -121,10 +128,25 @@ export async function complete(args) {
   const word = compWords[compCWord] || "";
 
   const completions = [];
+  const firstArg = compWords[1];
+  const isConfigContext = firstArg === "config";
+  const isMakeContext =
+    !firstArg || firstArg === "make" || !COMMANDS.includes(firstArg);
+
+  if (word.startsWith("--")) {
+    const allowedFlags = [...COMMON_FLAGS];
+    if (isConfigContext) {
+      allowedFlags.push(...CONFIG_ONLY_FLAGS);
+    } else if (isMakeContext) {
+      allowedFlags.push(...MAKE_ONLY_FLAGS);
+    }
+    completions.push(...allowedFlags.filter((flag) => flag.startsWith(word)));
+    stdout.write(completions.join(" "));
+    return;
+  }
+
   if (compCWord === 1) {
-    completions.push(
-      ...["config", "make", "watch"].filter((cmd) => cmd.startsWith(word)),
-    );
+    completions.push(...COMMANDS.filter((cmd) => cmd.startsWith(word)));
   }
   completions.push(...completeDirs(word));
   completions.push(...completeScripts(word));
