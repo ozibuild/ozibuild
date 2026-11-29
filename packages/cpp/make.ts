@@ -34,15 +34,15 @@ export async function make(
     options: { cwd: dir },
   });
   await requireBin(ctx, "make");
-  await makeCmd(ctx, {
-    output: { label: `make ${name}` },
+  await makeCmd(ctx.root, {
+    output: { label: `make:${dir}:${name}` },
     bin: "make",
     args: ["-j"].concat(params.targets || []),
     options: { cwd: dir },
   });
   if (params.install) {
-    await makeCmd(ctx, {
-      output: { label: `make install ${name}` },
+    await makeCmd(ctx.root, {
+      output: { label: `make-install:${dir}:${name}` },
       bin: "make",
       args: ["install"],
       options: { cwd: dir },

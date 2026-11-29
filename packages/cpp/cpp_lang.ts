@@ -203,18 +203,18 @@ export async function cppTest(
   const test = await cppBinary(ctx, bin, params);
   const cwd = dirname(test.bin);
   const out = ctx.outputPath(true);
-  const dataOuts: string[] = [];
-  for (const d of params.data || []) {
-    const dOut = join(out, d);
-    dataOuts.push(dOut);
-    await make(ctx, {
-      output: { file: dOut },
-      deps: [{ file: d }],
-      builder: () => {
-        copyFileSync(ctx.resolvePath(d), dOut);
-      },
-    });
-  }
+  const dataOuts: string[] = (params.data || []).map((d) => join(out, d));
+  await Promise.all(
+    (params.data || []).map((d, idx) =>
+      make(ctx, {
+        output: { file: dataOuts[idx] },
+        deps: [{ file: d }],
+        builder: () => {
+          copyFileSync(ctx.resolvePath(d), dataOuts[idx]);
+        },
+      }),
+    ),
+  );
   const stdout: string[] = [];
   const hasSharedLibs = test.sharedLibs != null && test.sharedLibs.length > 0;
   await make(ctx, {

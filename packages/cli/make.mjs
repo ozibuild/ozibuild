@@ -2,6 +2,7 @@ import {
   findAncestorRootPaths,
   findRootScript,
   log,
+  resolveDepValue,
   sourceDirContext,
 } from "@ozibuild/core";
 import { existsSync, lstatSync } from "node:fs";
@@ -100,7 +101,7 @@ export async function make(targets, options = {}) {
   }
 
   const { resolved, touchedRoots } = await resolveTargets(targets);
-  await Promise.all(resolved.map((entry) => entry.fn()));
+  await Promise.all(resolved.map((entry) => resolveDepValue(entry.fn)));
 
   if (options.dumpConfig) {
     const useDefaults = options.dumpConfig === "defaults";

@@ -2,7 +2,12 @@ import { existsSync, lstatSync, readdirSync, watch } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { stdin } from "node:process";
 
-import { beginBuildPass, resetWatcher, setWatcher } from "@ozibuild/core";
+import {
+  beginBuildPass,
+  resetWatcher,
+  resolveDepValue,
+  setWatcher,
+} from "@ozibuild/core";
 import { resolveTargets } from "./make.mjs";
 
 export const MAX_WATCH_DIR_FILES = 1000;
@@ -176,7 +181,9 @@ export class CliWatchManager {
         const label = this.entries.map((e) => e.label).join(" ");
         try {
           console.info(`(Re)building ${label}...`);
-          await Promise.all(this.entries.map((entry) => entry.fn()));
+          await Promise.all(
+            this.entries.map((entry) => resolveDepValue(entry.fn)),
+          );
           console.info(`${label}: success`);
           this.onBuildComplete?.();
         } catch (e) {

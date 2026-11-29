@@ -22,7 +22,7 @@ export async function cmakeGitLib(
   const dir = join(cwd, name);
 
   // Deduplicate clone/checkout/pull as a single per-pass task so concurrent targets never race.
-  await make(ctx, {
+  await make(ctx.root, {
     output: { label: `git:${dir}` },
     params: ["git", params.gitUrl, params.gitBranch || "", dir],
     builder: async (makeContext: MakeContext) => {
@@ -54,8 +54,8 @@ export async function cmakeGitLib(
     deps: [{ file: join(dir, "CMakeLists.txt") }],
     options: { cwd: buildDir },
   });
-  await makeCmd(ctx, {
-    output: { label: `make ${name}` },
+  await makeCmd(ctx.root, {
+    output: { label: `make:${buildDir}:${name}` },
     bin: "make",
     args: ["-j"].concat(params.makeTargets || []),
     options: { cwd: buildDir },

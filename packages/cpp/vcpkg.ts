@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -63,20 +64,18 @@ function findPkgConfigDeps(
   resolvedRoot: VcpkgRoot,
   module: string,
 ): MakeEntity[] {
+  const seen = new Set<string>();
   const deps: MakeEntity[] = [];
-  const candidates = [
-    join(resolvedRoot.system, "lib/pkgconfig", `${module}.pc`),
-    join(resolvedRoot.system, "share/pkgconfig", `${module}.pc`),
-  ];
-  for (const pc of candidates) {
-    if (existsSync(pc)) {
-      deps.push({ file: pc });
+  const addIfExists = (filePath: string) => {
+    if (!seen.has(filePath) && existsSync(filePath)) {
+      seen.add(filePath);
+      deps.push({ file: filePath });
     }
-  }
-  const vcpkgJson = ctx.resolvePath("vcpkg.json");
-  if (existsSync(vcpkgJson)) {
-    deps.push({ file: vcpkgJson });
-  }
+  };
+  addIfExists(join(resolvedRoot.system, "lib/pkgconfig", `${module}.pc`));
+  addIfExists(join(resolvedRoot.system, "share/pkgconfig", `${module}.pc`));
+  addIfExists(ctx.resolvePath("vcpkg.json"));
+  addIfExists(ctx.root.resolvePath("vcpkg.json"));
   return deps;
 }
 
@@ -91,18 +90,27 @@ export async function vcpkgPkgConfig(
     join(resolvedRoot.system, "lib/pkgconfig/"),
     join(resolvedRoot.system, "share/pkgconfig/"),
   ].join(":");
-  const outFile = ctx.outputFile(
-    `.vcpkg-pkgconfig/${sanitizeFileSegment(module)}.json`,
+  const rootKey = createHash("md5")
+    .update(resolvedRoot.dir)
+    .digest("hex")
+    .slice(0, 8);
+  const outFile = ctx.root.outputFile(
+    `.vcpkg-pkgconfig/${rootKey}_${sanitizeFileSegment(module)}.json`,
   );
   const deps = findPkgConfigDeps(ctx, resolvedRoot, module);
 
-  await make(ctx, {
+  await make(ctx.root, {
     output: { file: outFile },
     deps,
-    params: ["vcpkg-pkg-config", module, pkgConfigPath, `cwd:${ctx.absolutePath}`],
+    params: [
+      "vcpkg-pkg-config",
+      module,
+      pkgConfigPath,
+      `cwd:${ctx.root.absolutePath}`,
+    ],
     builder: async (makeContext: MakeContext) => {
       const spawnOpts = {
-        cwd: ctx.absolutePath,
+        cwd: ctx.root.absolutePath,
         env: {
           ...process.env,
           PKG_CONFIG_PATH: pkgConfigPath,

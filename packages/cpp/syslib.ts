@@ -75,15 +75,15 @@ export async function pkgConfig(
   ctx: SourceDirContext,
   module: string,
 ): Promise<CppLibrary> {
-  const outFile = ctx.outputFile(
+  const outFile = ctx.root.outputFile(
     `.pkgconfig/${sanitizeFileSegment(module)}.json`,
   );
-  await make(ctx, {
+  await make(ctx.root, {
     output: { file: outFile },
     deps: [],
-    params: ["pkg-config", module, `cwd:${ctx.absolutePath}`],
+    params: ["pkg-config", module, `cwd:${ctx.root.absolutePath}`],
     builder: async (makeContext: MakeContext) => {
-      const spawnOpts = { cwd: ctx.absolutePath };
+      const spawnOpts = { cwd: ctx.root.absolutePath };
       const [cflagsRaw, ldflagsRaw] = await Promise.all([
         cmd(makeContext, "pkg-config", ["--cflags", module], spawnOpts),
         cmd(makeContext, "pkg-config", ["--libs", module], spawnOpts),

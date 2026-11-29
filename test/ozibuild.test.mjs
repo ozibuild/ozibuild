@@ -204,6 +204,24 @@ describe("make caching, deduplication, and promise-returning deps", () => {
     assert.equal(baseRuns, 1);
     assert.equal(readFileSync(b1, "utf8"), "base!-1");
     assert.equal(readFileSync(b2, "utf8"), "base!-2");
+
+    // Plain user async dep function (even without make()) runs once per build pass
+    let plainRuns = 0;
+    async function plainAsyncDep() {
+      plainRuns++;
+      return "computed";
+    }
+    const [r1, r2, r3] = await resolveDepValues([
+      plainAsyncDep,
+      plainAsyncDep,
+      plainAsyncDep,
+    ]);
+    assert.equal(plainRuns, 1);
+    assert.deepEqual([r1, r2, r3], ["computed", "computed", "computed"]);
+
+    beginBuildPass();
+    await resolveDepValues([plainAsyncDep, plainAsyncDep]);
+    assert.equal(plainRuns, 2);
   });
 
   it("caches directory outputs and detects file edits inside directory deps", async () => {

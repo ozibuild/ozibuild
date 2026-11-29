@@ -133,10 +133,43 @@ export function toEntity(
   return { label: value };
 }
 
-/** Resolves a single {@link Dep} (value, promise, or function returning a value/promise). */
+interface DepFnCacheEntry {
+  epoch: number;
+  failed?: boolean;
+  promise: Promise<any>;
+}
+
+declare global {
+  var oziDepFnCache: Map<Function, DepFnCacheEntry>;
+}
+globalThis.oziDepFnCache =
+  globalThis.oziDepFnCache || new Map<Function, DepFnCacheEntry>();
+
+/** Resolves a single {@link Dep} (value, promise, or function returning a value/promise).
+ * Functions are deduplicated within the same build pass so shared dep functions launch at most once.
+ */
 export async function resolveDepValue<T>(dep: Dep<T>): Promise<T> {
   if (typeof dep === "function") {
-    return await (dep as () => T | Promise<T>)();
+    const fn = dep as () => T | Promise<T>;
+    const cached = globalThis.oziDepFnCache.get(fn);
+    if (
+      cached != null &&
+      !cached.failed &&
+      cached.epoch === globalThis.ozibuildEpoch
+    ) {
+      return (await cached.promise) as T;
+    }
+    const entry: DepFnCacheEntry = {
+      epoch: globalThis.ozibuildEpoch,
+      promise: Promise.resolve()
+        .then(() => fn())
+        .catch((err) => {
+          entry.failed = true;
+          throw err;
+        }),
+    };
+    globalThis.oziDepFnCache.set(fn, entry);
+    return (await entry.promise) as T;
   }
   return await dep;
 }
@@ -248,6 +281,7 @@ export function beginBuildPass(): void {
 /** Clears all in-memory build tasks and advances the build pass epoch. */
 export function resetBuildTasks(): void {
   globalThis.ozibuilds.clear();
+  globalThis.oziDepFnCache.clear();
   globalThis.ozibuildEpoch++;
 }
 

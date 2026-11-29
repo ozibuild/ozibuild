@@ -22,7 +22,7 @@ export async function git(
 ): Promise<string> {
   const cwd = ctx.outputPath(true);
   const dir = join(cwd, repository);
-  await make(ctx, {
+  await make(ctx.root, {
     output: { label: `git:${dir}` },
     params: ["git", params.url, params.branch || "", params.tag || "", dir],
     builder: async (makeContext: MakeContext) => {

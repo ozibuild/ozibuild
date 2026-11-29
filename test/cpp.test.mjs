@@ -556,14 +556,16 @@ fi
     process.env.PATH = `${binDir}:${origPath}`;
     try {
       const ctx = sourceDirContext(workDir);
+      const mathCtx = sourceDirContext(join(workDir, "math"));
+      const fmtCtx = sourceDirContext(join(workDir, "fmt"));
+      const appCtx = sourceDirContext(join(workDir, "app"));
       const getVcpkg = () => vcpkgInstall(ctx);
-      const getDemoLib = () => vcpkgPkgConfig(ctx, getVcpkg, "demo");
 
-      // Launch 3 concurrent targets referencing both vcpkgInstall and vcpkgPkgConfig
+      // Launch 3 concurrent targets across DIFFERENT subdirectories referencing vcpkgInstall and vcpkgPkgConfig
       const results = await Promise.all([
-        getDemoLib(),
-        getDemoLib(),
-        getDemoLib(),
+        vcpkgPkgConfig(mathCtx, getVcpkg, "demo"),
+        vcpkgPkgConfig(fmtCtx, getVcpkg, "demo"),
+        vcpkgPkgConfig(appCtx, getVcpkg, "demo"),
       ]);
       for (const lib of results) {
         assert.deepEqual(lib.cflags, ["-I/demo/v1/include"]);
@@ -579,11 +581,14 @@ fi
         .split("\n")
         .filter(Boolean).length;
       assert.equal(vcpkgRuns1, 1);
-      assert.equal(pkgConfigRuns1, 2); // 1x --cflags + 1x --libs
+      assert.equal(pkgConfigRuns1, 2); // 1x --cflags + 1x --libs across all subdirs
 
       // Second build pass with unchanged vcpkg.json -> full disk cache hit
       beginBuildPass();
-      const cachedResults = await Promise.all([getDemoLib(), getDemoLib()]);
+      const cachedResults = await Promise.all([
+        vcpkgPkgConfig(mathCtx, getVcpkg, "demo"),
+        vcpkgPkgConfig(appCtx, getVcpkg, "demo"),
+      ]);
       assert.deepEqual(cachedResults[0].cflags, ["-I/demo/v1/include"]);
       const vcpkgRuns2 = readFileSync(vcpkgCountFile, "utf8")
         .trim()
@@ -602,7 +607,7 @@ fi
         JSON.stringify({ name: "demo", version: "2.0.0" }),
       );
       beginBuildPass();
-      const updated = await getDemoLib();
+      const updated = await vcpkgPkgConfig(appCtx, getVcpkg, "demo");
       assert.deepEqual(updated.cflags, ["-I/demo/v2/include"]);
       const vcpkgRuns3 = readFileSync(vcpkgCountFile, "utf8")
         .trim()
@@ -676,10 +681,13 @@ fi
       assert.match(b1.trim(), /ozi_check_tool/);
       assert.equal(b1, b2);
 
+      const mathCtx = sourceDirContext(join(workDir, "math"));
+      const fmtCtx = sourceDirContext(join(workDir, "fmt"));
+      const appCtx = sourceDirContext(join(workDir, "app"));
       const [p1, p2, p3] = await Promise.all([
-        pkgConfig(ctx, "sysmod"),
-        pkgConfig(ctx, "sysmod"),
-        pkgConfig(ctx, "sysmod"),
+        pkgConfig(mathCtx, "sysmod"),
+        pkgConfig(fmtCtx, "sysmod"),
+        pkgConfig(appCtx, "sysmod"),
       ]);
       assert.deepEqual(p1, { cflags: ["-I/sys/inc"], ldflags: ["-lsysmod"] });
       assert.deepEqual(p2, p1);
@@ -690,7 +698,7 @@ fi
         2,
       );
 
-      // Next build pass hits disk cache for pkgConfig
+      // Next build pass hits disk cache for pkgConfig even from another subdir
       beginBuildPass();
       const p4 = await pkgConfig(ctx, "sysmod");
       assert.deepEqual(p4, p1);
