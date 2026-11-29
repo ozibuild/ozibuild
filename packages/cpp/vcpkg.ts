@@ -91,9 +91,8 @@ export async function vcpkgPkgConfig(
     join(resolvedRoot.system, "lib/pkgconfig/"),
     join(resolvedRoot.system, "share/pkgconfig/"),
   ].join(":");
-  const outFile = join(
-    resolvedRoot.dir,
-    `.pkgconfig-${sanitizeFileSegment(module)}.json`,
+  const outFile = ctx.outputFile(
+    `.vcpkg-pkgconfig/${sanitizeFileSegment(module)}.json`,
   );
   const deps = findPkgConfigDeps(ctx, resolvedRoot, module);
 

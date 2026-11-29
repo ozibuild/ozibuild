@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -25,10 +26,13 @@ import {
 import {
   cmakeGitLib,
   cppLibrary,
+  pkgConfig,
   requireBin,
   requireCmd,
   vcpkgCustomLib,
   vcpkgHeaderLib,
+  vcpkgInstall,
+  vcpkgPkgConfig,
 } from "../packages/cpp/index.js";
 import { git } from "../packages/sys/index.js";
 import { CliWatchManager } from "../packages/cli/watch.mjs";
@@ -454,5 +458,289 @@ describe("C++ ecosystem helpers (syslib, cmake, autotools, vcpkg, sys/git)", () 
       "-I/mock/vcpkg_installed/x64-linux/include",
     ]);
     assert.deepEqual(customLib.ldflags, ["-lfoo"]);
+  });
+});
+
+describe("Concurrent multi-target deduplication and caching (cpp & vcpkg)", () => {
+  it("launches shared cpp targets only once when multiple make targets are invoked together", () => {
+    const workDir = cloneCppFixture();
+    const out = execFileSync(
+      process.execPath,
+      [CLI_BIN, "make", ":app", ":appTest", ":fmtLib", ":mathLib"],
+      { cwd: workDir, encoding: "utf8" },
+    );
+    assert.match(out, /Built :app :appTest :fmtLib :mathLib/);
+
+    const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
+    const cleanOut = stripAnsi(out);
+    const countMatches = (text, pattern) => (text.match(pattern) || []).length;
+    assert.equal(countMatches(cleanOut, /math\/math\.o: \.\.\./g), 1);
+    assert.equal(countMatches(cleanOut, /math\/libmath\.a: \.\.\./g), 1);
+    assert.equal(countMatches(cleanOut, /fmt\/fmt\.o: \.\.\./g), 1);
+    assert.equal(countMatches(cleanOut, /fmt\/libfmt\.a: \.\.\./g), 1);
+    assert.equal(countMatches(cleanOut, /app\/app: \.\.\./g), 1);
+    assert.equal(countMatches(cleanOut, /app\/app_test: \.\.\./g), 1);
+
+    // Second CLI invocation hits disk cache for all compiled artifacts
+    const out2 = stripAnsi(
+      execFileSync(
+        process.execPath,
+        [CLI_BIN, "make", ":app", ":fmtLib", ":mathLib"],
+        { cwd: workDir, encoding: "utf8" },
+      ),
+    );
+    assert.equal(countMatches(out2, /math\/math\.o: \.\.\./g), 0);
+    assert.equal(countMatches(out2, /math\/libmath\.a: \.\.\./g), 0);
+    assert.equal(countMatches(out2, /app\/app: \.\.\./g), 0);
+    assert.equal(countMatches(out2, /math\/math\.o: cached/g), 1);
+    assert.equal(countMatches(out2, /app\/app: cached/g), 1);
+  });
+
+  it("deduplicates and caches vcpkgInstall and vcpkgPkgConfig across concurrent targets", async () => {
+    const workDir = cloneCppFixture();
+    const binDir = createTempDir("ozibuild-fake-vcpkg-");
+    const vcpkgCountFile = join(binDir, "vcpkg.count");
+    const pkgConfigCountFile = join(binDir, "pkgconfig.count");
+    writeFileSync(vcpkgCountFile, "");
+    writeFileSync(pkgConfigCountFile, "");
+    writeFileSync(
+      join(workDir, "vcpkg.json"),
+      JSON.stringify({ name: "demo", version: "1.0.0" }),
+    );
+
+    // Fake vcpkg script: increments count, creates x64-linux/lib/pkgconfig/demo.pc
+    const fakeVcpkg = join(binDir, "vcpkg");
+    writeFileSync(
+      fakeVcpkg,
+      `#!/bin/sh
+echo 1 >> "${vcpkgCountFile}"
+install_root=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--x-install-root" ]; then
+    install_root="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+mkdir -p "$install_root/x64-linux/lib/pkgconfig"
+ver=$(cat vcpkg.json)
+echo "Name: demo" > "$install_root/x64-linux/lib/pkgconfig/demo.pc"
+echo "Version: $ver" >> "$install_root/x64-linux/lib/pkgconfig/demo.pc"
+`,
+    );
+    chmodSync(fakeVcpkg, 0o755);
+
+    // Fake pkg-config script: increments count and returns flags based on demo.pc
+    const fakePkgConfig = join(binDir, "pkg-config");
+    writeFileSync(
+      fakePkgConfig,
+      `#!/bin/sh
+echo 1 >> "${pkgConfigCountFile}"
+mode="$1"
+mod="$2"
+if [ "$mode" = "--cflags" ]; then
+  if [ -n "$PKG_CONFIG_PATH" ] && grep -q "2.0.0" "\${PKG_CONFIG_PATH%%:*}/demo.pc" 2>/dev/null; then
+    echo "-I/demo/v2/include"
+  else
+    echo "-I/demo/v1/include"
+  fi
+elif [ "$mode" = "--libs" ]; then
+  echo "-L/demo/lib -l$mod"
+fi
+`,
+    );
+    chmodSync(fakePkgConfig, 0o755);
+
+    const origPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${origPath}`;
+    try {
+      const ctx = sourceDirContext(workDir);
+      const getVcpkg = () => vcpkgInstall(ctx);
+      const getDemoLib = () => vcpkgPkgConfig(ctx, getVcpkg, "demo");
+
+      // Launch 3 concurrent targets referencing both vcpkgInstall and vcpkgPkgConfig
+      const results = await Promise.all([
+        getDemoLib(),
+        getDemoLib(),
+        getDemoLib(),
+      ]);
+      for (const lib of results) {
+        assert.deepEqual(lib.cflags, ["-I/demo/v1/include"]);
+        assert.deepEqual(lib.ldflags, ["-L/demo/lib", "-ldemo"]);
+      }
+
+      const vcpkgRuns1 = readFileSync(vcpkgCountFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean).length;
+      const pkgConfigRuns1 = readFileSync(pkgConfigCountFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean).length;
+      assert.equal(vcpkgRuns1, 1);
+      assert.equal(pkgConfigRuns1, 2); // 1x --cflags + 1x --libs
+
+      // Second build pass with unchanged vcpkg.json -> full disk cache hit
+      beginBuildPass();
+      const cachedResults = await Promise.all([getDemoLib(), getDemoLib()]);
+      assert.deepEqual(cachedResults[0].cflags, ["-I/demo/v1/include"]);
+      const vcpkgRuns2 = readFileSync(vcpkgCountFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean).length;
+      const pkgConfigRuns2 = readFileSync(pkgConfigCountFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean).length;
+      assert.equal(vcpkgRuns2, 1);
+      assert.equal(pkgConfigRuns2, 2);
+
+      // Update vcpkg.json -> invalidates both vcpkgInstall and vcpkgPkgConfig
+      writeFileSync(
+        join(workDir, "vcpkg.json"),
+        JSON.stringify({ name: "demo", version: "2.0.0" }),
+      );
+      beginBuildPass();
+      const updated = await getDemoLib();
+      assert.deepEqual(updated.cflags, ["-I/demo/v2/include"]);
+      const vcpkgRuns3 = readFileSync(vcpkgCountFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean).length;
+      const pkgConfigRuns3 = readFileSync(pkgConfigCountFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean).length;
+      assert.equal(vcpkgRuns3, 2);
+      assert.equal(pkgConfigRuns3, 4);
+    } finally {
+      process.env.PATH = origPath;
+    }
+  });
+
+  it("deduplicates requireBin, requireCmd, and caches pkgConfig across concurrent targets", async () => {
+    const workDir = cloneCppFixture();
+    const binDir = createTempDir("ozibuild-fake-syslib-");
+    const cmdCountFile = join(binDir, "cmd.count");
+    const pkgCountFile = join(binDir, "pkg.count");
+    writeFileSync(cmdCountFile, "");
+    writeFileSync(pkgCountFile, "");
+
+    const fakeCheck = join(binDir, "ozi_check_tool");
+    writeFileSync(
+      fakeCheck,
+      `#!/bin/sh
+echo 1 >> "${cmdCountFile}"
+echo "checked-ok"
+`,
+    );
+    chmodSync(fakeCheck, 0o755);
+
+    const fakePkgConfig = join(binDir, "pkg-config");
+    writeFileSync(
+      fakePkgConfig,
+      `#!/bin/sh
+echo 1 >> "${pkgCountFile}"
+if [ "$1" = "--cflags" ]; then
+  echo "-I/sys/inc"
+else
+  echo "-lsysmod"
+fi
+`,
+    );
+    chmodSync(fakePkgConfig, 0o755);
+
+    const origPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${origPath}`;
+    try {
+      const ctx = sourceDirContext(workDir);
+      const [c1, c2, c3] = await Promise.all([
+        requireCmd(ctx, ["ozi_check_tool"]),
+        requireCmd(ctx, ["ozi_check_tool"]),
+        requireCmd(ctx, ["ozi_check_tool"]),
+      ]);
+      assert.equal(c1.trim(), "checked-ok");
+      assert.equal(c2.trim(), "checked-ok");
+      assert.equal(c3.trim(), "checked-ok");
+      assert.equal(
+        readFileSync(cmdCountFile, "utf8").trim().split("\n").filter(Boolean)
+          .length,
+        1,
+      );
+
+      const [b1, b2] = await Promise.all([
+        requireBin(ctx, "ozi_check_tool"),
+        requireBin(ctx, "ozi_check_tool"),
+      ]);
+      assert.match(b1.trim(), /ozi_check_tool/);
+      assert.equal(b1, b2);
+
+      const [p1, p2, p3] = await Promise.all([
+        pkgConfig(ctx, "sysmod"),
+        pkgConfig(ctx, "sysmod"),
+        pkgConfig(ctx, "sysmod"),
+      ]);
+      assert.deepEqual(p1, { cflags: ["-I/sys/inc"], ldflags: ["-lsysmod"] });
+      assert.deepEqual(p2, p1);
+      assert.deepEqual(p3, p1);
+      assert.equal(
+        readFileSync(pkgCountFile, "utf8").trim().split("\n").filter(Boolean)
+          .length,
+        2,
+      );
+
+      // Next build pass hits disk cache for pkgConfig
+      beginBuildPass();
+      const p4 = await pkgConfig(ctx, "sysmod");
+      assert.deepEqual(p4, p1);
+      assert.equal(
+        readFileSync(pkgCountFile, "utf8").trim().split("\n").filter(Boolean)
+          .length,
+        2,
+      );
+    } finally {
+      process.env.PATH = origPath;
+    }
+  });
+
+  it("deduplicates concurrent cmakeGitLib targets and caches cmake configure across passes", async () => {
+    const srcRepo = createTempDir("ozibuild-cmake-conc-");
+    cpSync(join(CPP_FIXTURE_DIR, "cmake_sample"), srcRepo, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    execFileSync("git", ["init"], { cwd: srcRepo, env: gitEnv, stdio: "pipe" });
+    execFileSync("git", ["add", "."], { cwd: srcRepo, env: gitEnv, stdio: "pipe" });
+    execFileSync("git", ["commit", "-m", "init"], {
+      cwd: srcRepo,
+      env: gitEnv,
+      stdio: "pipe",
+    });
+
+    const workDir = cloneCppFixture();
+    const ctx = sourceDirContext(workDir);
+    const buildCmake = () =>
+      cmakeGitLib(ctx, "conc_cmake_lib", {
+        gitUrl: srcRepo,
+        cmakeDefs: { GREET_NUM: 55 },
+        makeTargets: ["tiny_bin"],
+      });
+
+    // Launch two concurrent targets depending on the same cmakeGitLib
+    const [dir1, dir2] = await Promise.all([buildCmake(), buildCmake()]);
+    assert.equal(dir1, dir2);
+    const cacheFile = join(dir1, "build", "CMakeCache.txt");
+    assert.equal(existsSync(cacheFile), true);
+    const mtime1 = statSync(cacheFile).mtimeMs;
+
+    // Next pass reuses cached CMakeCache.txt without re-running cmake configure
+    beginBuildPass();
+    await buildCmake();
+    assert.equal(statSync(cacheFile).mtimeMs, mtime1);
   });
 });
